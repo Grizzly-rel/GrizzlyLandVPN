@@ -73,7 +73,7 @@ public class OpenVpnConfigBuilder {
             sb.append("cipher none\n");
             sb.append("auth none\n");
             sb.append("ifconfig 10.8.0.2 10.8.0.1\n");
-            sb.append("keepalive 10 60\n");
+            sb.append("keepalive 25 75\n");
         } else {
             // Режим PKI.
             if (caPath != null) {
@@ -521,7 +521,7 @@ public class OpenVpnConfigBuilder {
             sb.append("cipher none\n");
             sb.append("auth none\n");
             sb.append("ifconfig 10.8.0.2 10.8.0.1\n");
-            sb.append("keepalive 10 60\n");
+            sb.append("keepalive 25 75\n");
         } else {
             String ca = c.getOvpnCa();
             if (ca != null && !ca.trim().isEmpty()) {
