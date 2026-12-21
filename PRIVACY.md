@@ -8,8 +8,12 @@ GrizzlyLandVPN is an offline-first Android VPN client. The application:
 - **Does not have a backend.** The app talks only to the VPN servers that the user
   configures themselves (their own servers or servers of their choice). Credentials
   and configuration files are stored locally on the device only.
-- Connection logs, if the user enables the in-app log, are kept **in RAM only**
-  (a rotating buffer of the last 3000 lines) and are never sent anywhere.
+- The in-app connection log is kept **in RAM only** (a rotating buffer of the
+  last 3000 lines) and is never sent anywhere.
+- The Xray core itself writes its own error log (and, only in verbose mode,
+  an access log) to files in the app's private storage **while a session is
+  running**; those files are deleted when the VPN stops and before the next
+  session starts. Nothing is uploaded anywhere at any time.
 
 Permissions used:
 

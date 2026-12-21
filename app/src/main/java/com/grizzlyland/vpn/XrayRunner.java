@@ -26,6 +26,9 @@ public class XrayRunner {
 
     private volatile boolean running = false;
 
+    /** Каталог логов текущего запуска (для очистки файлов при остановке). */
+    private volatile String lastLogDir = null;
+
     /**
      * Обнуляет файлы логов прошлых сессий. Xray открывает их в append-режиме —
      * без этого они растут от сессии к сессии неограниченно. Вызывать ДО
@@ -49,6 +52,7 @@ public class XrayRunner {
         if (running) {
             return;
         }
+        lastLogDir = logDir;
         resetLogFiles(logDir);
         Libxray.setTunFd(tunFd);
         String json = XrayConfigBuilder.buildTun(config, logDir);
@@ -73,6 +77,7 @@ public class XrayRunner {
         if (running) {
             return;
         }
+        lastLogDir = logDir;
         resetLogFiles(logDir);
         Libxray.setTunFd(tunFd);
         String json = XrayConfigBuilder.buildTunWg(config, logDir);
@@ -96,6 +101,7 @@ public class XrayRunner {
         if (running) {
             return;
         }
+        lastLogDir = logDir;
         resetLogFiles(logDir);
         String raw = config.getXrayCustomJson();
         if (raw == null || raw.trim().isEmpty()) {
@@ -157,6 +163,7 @@ public class XrayRunner {
         if (running) {
             return;
         }
+        lastLogDir = logDir;
         resetLogFiles(logDir);
         String json = XrayConfigBuilder.build(config, logDir);
         Log.i(TAG, "Starting Xray (SOCKS mode) config:\n" + json);
@@ -181,6 +188,13 @@ public class XrayRunner {
             LogStore.add("Xray", L10n.s(R.string.log_xrun_15) + t);
         }
         running = false;
+        // Лог-файлы ядра существуют только на время сессии: после остановки
+        // удаляем их (иначе xray_error.log / xray_access.log оставались на
+        // диске до следующего запуска, хотя журнал приложения — в RAM).
+        if (lastLogDir != null) {
+            resetLogFiles(lastLogDir);
+            lastLogDir = null;
+        }
         Log.i(TAG, "Xray stopped");
         LogStore.add("Xray", L10n.s(R.string.log_xrun_16));
     }

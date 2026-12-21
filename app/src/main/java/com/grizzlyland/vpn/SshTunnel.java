@@ -4,11 +4,13 @@ import android.os.ParcelFileDescriptor;
 import android.util.Log;
 
 import com.jcraft.jsch.HostKey;
+import com.jcraft.jsch.HostKeyRepository;
 import com.jcraft.jsch.JSch;
 import com.jcraft.jsch.JSchException;
 import com.jcraft.jsch.Logger;
 import com.jcraft.jsch.Session;
 import com.jcraft.jsch.SocketFactory;
+import com.jcraft.jsch.UserInfo;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -34,8 +36,12 @@ import java.util.function.IntConsumer;
  * и подцепляется сам, без перезапуска сервиса. Финальный отказ — только для ПОСТОЯННЫХ
  * ошибок, где ретраи бессмысленны: неверный логин/пароль/ключ или смена хост-ключа.
  *
- * Хост-ключ пинится по TOFU: первый отпечаток сохраняется в настройках, при смене —
- * жёсткий отказ (анти-MITM; сбросить можно в настройках SSH).
+ * Хост-ключ пинится по TOFU и проверяется ДО авторизации: {@link PinningHostKeyRepository}
+ * призывается jsch во время KEX, ещё до отправки пароля/ключа, при
+ * {@code StrictHostKeyChecking=yes}. Первый отпечаток сохраняется в настройках,
+ * при смене — жёсткий отказ (анти-MITM; сбросить можно в настройках SSH).
+ * Проверка после {@code connect()} (как было раньше) уже запоздала: пароль мог
+ * уйти подменённому серверу до того, как приложение заметило несовпадение.
  *
  * Все исходящие сокеты сессии проходят через protect(fd) — иначе SSH-трафик
  * уйдёт в собственный TUN приложения и зациклится.
@@ -196,6 +202,11 @@ public class SshTunnel {
     private int connectSession() throws Exception {
         closeSession();
         JSch jsch = new JSch();
+        // Проверка хост-ключа ДО авторизации: jsch вызывает check() во время
+        // KEX, и при StrictHostKeyChecking=yes несовпадение роняет connect()
+        // до того, как пароль/ключ уйдут серверу.
+        PinningHostKeyRepository hostKeyRepo = new PinningHostKeyRepository(jsch);
+        jsch.setHostKeyRepository(hostKeyRepo);
         if (keyAuth) {
             byte[] pass = (keyPass == null || keyPass.isEmpty()) ? null : keyPass.getBytes("UTF-8");
             try {
@@ -208,7 +219,7 @@ public class SshTunnel {
         }
         Session s = jsch.getSession(user, host, port);
         s.setSocketFactory(new ProtectedSocketFactory());
-        s.setConfig("StrictHostKeyChecking", "no"); // пин хост-ключа делаем сами (TOFU) ниже
+        s.setConfig("StrictHostKeyChecking", "yes"); // сверка — PinningHostKeyRepository (TOFU) выше
         s.setServerAliveInterval(SERVER_ALIVE_INTERVAL_MS);
         s.setServerAliveCountMax(3);
         if (!keyAuth) {
@@ -222,14 +233,24 @@ public class SshTunnel {
             s.connect(CONNECT_TIMEOUT_MS);
         } catch (JSchException e) {
             String m = e.getMessage() == null ? "" : e.getMessage();
-            if (m.contains("Auth fail") || m.contains("Auth cancel") || m.contains("AUTH fail")) {
+            if (hostKeyRepo.hostKeyChanged) {
+                // check() уже залогировал было/стало; ретраи бессмысленны —
+                // это смена хост-ключа, а не пропажа сети.
+                throw new PermanentException(L10n.s(R.string.log_ssh_13)
+                        + config.getSshHostKeyFp() + L10n.s(R.string.log_ssh_14)
+                        + hostKeyRepo.presentedFingerprint + L10n.s(R.string.log_ssh_15)
+                        + L10n.s(R.string.log_ssh_16));
+            }
+            if (m.contains("Auth fail") || m.contains("Auth cancel") || m.contains("AUTH fail")
+                    || m.toLowerCase().contains("host key")) {
                 throw new PermanentException(L10n.s(R.string.log_ssh_10) + user + "@"
                         + host + ":" + port + L10n.s(R.string.log_ssh_11));
             }
             throw e; // сетевые/протокольные — ретраятся супервизором
         }
 
-        // TOFU-пин хост-ключа: первый раз сохраняем, дальше сверяем.
+        // Поясная проверка после connect(): основная сверка уже прошла в
+        // PinningHostKeyRepository (до авторизации) — здесь только страховка.
         HostKey hk = s.getHostKey();
         String fp = hk == null ? "" : hk.getFingerPrint(jsch);
         String stored = config.getSshHostKeyFp();
@@ -272,6 +293,89 @@ public class SshTunnel {
                 s.disconnect();
             } catch (Exception ignored) {
             }
+        }
+    }
+
+    /**
+     * TOFU-репозиторий хост-ключей: jsch вызывает {@link #check} во время KEX,
+     * ДО авторизации. При {@code StrictHostKeyChecking=yes} возврат
+     * {@link #CHANGED} роняет {@code Session.connect()} до отправки
+     * пароля/ключа. Первый встреченный отпечаток сохраняется (TOFU);
+     * повторное подключение с другим отпечатком — отказ, а не ретрай.
+     */
+    private class PinningHostKeyRepository implements HostKeyRepository {
+        private final JSch jsch;
+        /** true, если текущий check() отклонил ключ как изменённый. */
+        boolean hostKeyChanged = false;
+        /** Отпечаток ключа, представленного сервером в последнем check(). */
+        String presentedFingerprint = "";
+
+        PinningHostKeyRepository(JSch jsch) {
+            this.jsch = jsch;
+        }
+
+        @Override
+        public int check(String host, byte[] key) {
+            String fp;
+            try {
+                fp = new HostKey(host, key).getFingerPrint(jsch);
+            } catch (JSchException e) {
+                hostKeyChanged = true;
+                return CHANGED; // непарсится — не доверяем, не авторизуемся
+            }
+            presentedFingerprint = fp;
+            String stored = config.getSshHostKeyFp();
+            if (stored == null || stored.trim().isEmpty()) {
+                config.setSshHostKeyFp(fp);
+                LogStore.add("SSH", L10n.s(R.string.log_ssh_12) + fp);
+                return OK;
+            }
+            if (stored.equals(fp)) {
+                return OK;
+            }
+            hostKeyChanged = true;
+            LogStore.add("SSH", L10n.s(R.string.log_ssh_13) + stored
+                    + L10n.s(R.string.log_ssh_14) + fp + L10n.s(R.string.log_ssh_15)
+                    + L10n.s(R.string.log_ssh_16));
+            return CHANGED;
+        }
+
+        @Override
+        public void add(HostKey key, UserInfo ui) {
+            // При StrictHostKeyChecking=yes jsch add() не зовёт; страховка:
+            // сохраняем только если ещё ничего не зафиксировано.
+            try {
+                String stored = config.getSshHostKeyFp();
+                if ((stored == null || stored.trim().isEmpty())
+                        && key != null && key.getFingerPrint(jsch) != null) {
+                    config.setSshHostKeyFp(key.getFingerPrint(jsch));
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        @Override
+        public void remove(String host, String type) {
+            // Сброс отпечатка делается в настройках SSH (SshSettingsActivity).
+        }
+
+        @Override
+        public void remove(String host, String type, byte[] key) {
+        }
+
+        @Override
+        public String getKnownHostsRepositoryID() {
+            return "grizzlyland";
+        }
+
+        @Override
+        public HostKey[] getHostKey() {
+            return new HostKey[0];
+        }
+
+        @Override
+        public HostKey[] getHostKey(String host, String type) {
+            return new HostKey[0];
         }
     }
 
