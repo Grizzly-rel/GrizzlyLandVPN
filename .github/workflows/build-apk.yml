@@ -37,10 +37,13 @@ jobs:
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n1)
           "$APKSIGNER" verify --print-certs app/build/outputs/apk/release/app-release.apk
 
-      - name: SHA-256 checksum
+      - name: Rename APK and write SHA-256 checksum
+        # Имя в SHA256SUMS.txt должно совпадать с именем ассета релиза,
+        # иначе `sha256sum -c` не сработает (было: app-release.apk).
         run: |
           cd app/build/outputs/apk/release
-          sha256sum app-release.apk > SHA256SUMS.txt
+          mv app-release.apk "GrizzlyLandVPN-${{ github.ref_name }}.apk"
+          sha256sum "GrizzlyLandVPN-${{ github.ref_name }}.apk" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload APK artifact
@@ -48,6 +51,6 @@ jobs:
         with:
           name: GrizzlyLandVPN-${{ github.ref_name }}-CI-debug-signed
           path: |
-            app/build/outputs/apk/release/app-release.apk
+            app/build/outputs/apk/release/GrizzlyLandVPN-${{ github.ref_name }}.apk
             app/build/outputs/apk/release/SHA256SUMS.txt
           if-no-files-found: error
